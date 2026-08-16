@@ -1,0 +1,273 @@
+name: Create private Infuse Plus + Trakt app
+
+on:
+  workflow_dispatch:
+    inputs:
+      ipa_url:
+        description: Direct URL to a decrypted Infuse IPA
+        required: true
+        type: string
+      ipa_sha256:
+        description: Expected SHA-256 of the input IPA
+        required: true
+        type: string
+      expected_version:
+        description: Expected Infuse version
+        default: "8.5.1"
+        required: true
+        type: string
+      tweak_version:
+        description: InfusePlus release version
+        default: "2.6"
+        required: true
+        type: string
+      infuseplus_sha256:
+        description: Expected SHA-256 of the InfusePlus arm64 deb
+        default: "68193860722033b3ea2a748c466fe5074ea63e00db5045123ad08e7e5104734e"
+        required: true
+        type: string
+      display_name:
+        description: App display name
+        default: "Infuse"
+        required: true
+        type: string
+      bundle_id:
+        description: Output bundle identifier
+        default: "com.firecore.infuse"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-scan-release:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    env:
+      IPA_URL: ${{ inputs.ipa_url }}
+      IPA_SHA256: ${{ inputs.ipa_sha256 }}
+      EXPECTED_VERSION: ${{ inputs.expected_version }}
+      TWEAK_VERSION: ${{ inputs.tweak_version }}
+      INFUSEPLUS_SHA256: ${{ inputs.infuseplus_sha256 }}
+      DISPLAY_NAME: ${{ inputs.display_name }}
+      OUTPUT_BUNDLE_ID: ${{ inputs.bundle_id }}
+      CYAN_COMMIT: 740d3716dcd98c20c000f12cdb88f1f0b2a533a4
+
+    steps:
+      - name: Check out injection sources
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Validate workflow inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$IPA_URL" == https://* ]]
+          [[ "$IPA_SHA256" =~ ^[0-9A-Fa-f]{64}$ ]]
+          [[ "$INFUSEPLUS_SHA256" =~ ^[0-9A-Fa-f]{64}$ ]]
+          [[ "$EXPECTED_VERSION" =~ ^[0-9]+([.][0-9]+){1,3}$ ]]
+          [[ "$TWEAK_VERSION" =~ ^[0-9]+([.][0-9]+){1,3}$ ]]
+          [[ "$OUTPUT_BUNDLE_ID" =~ ^[A-Za-z0-9.-]+$ ]]
+
+      - name: Install pinned tooling and malware scanner
+        shell: bash
+        run: |
+          set -euo pipefail
+          brew install clamav ldid make
+          pipx install --force "https://github.com/asdfzxcvbn/pyzule-rw/archive/${CYAN_COMMIT}.zip"
+          mkdir -p "$RUNNER_TEMP/clamav-db"
+          freshclam --datadir="$RUNNER_TEMP/clamav-db"
+          clamscan --database="$RUNNER_TEMP/clamav-db" --version
+          cyan --version
+
+      - name: Download and verify input IPA
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --fail --location --retry 3 --retry-delay 2 \
+            --output "$RUNNER_TEMP/Infuse-input.ipa" "$IPA_URL"
+          printf '%s  %s\n' "$IPA_SHA256" "$RUNNER_TEMP/Infuse-input.ipa" \
+            | shasum -a 256 --check
+          unzip -tq "$RUNNER_TEMP/Infuse-input.ipa"
+
+          IPA_PATH="$RUNNER_TEMP/Infuse-input.ipa" python3 <<'PY'
+          import os
+          import plistlib
+          import zipfile
+
+          path = os.environ["IPA_PATH"]
+          expected = os.environ["EXPECTED_VERSION"]
+          with zipfile.ZipFile(path) as archive:
+              app_plists = [
+                  name for name in archive.namelist()
+                  if name.count("/") == 2
+                  and name.startswith("Payload/")
+                  and name.endswith(".app/Info.plist")
+              ]
+              if len(app_plists) != 1:
+                  raise SystemExit(f"expected one app Info.plist, found {len(app_plists)}")
+              info = plistlib.loads(archive.read(app_plists[0]))
+          if info.get("CFBundleIdentifier") != "com.firecore.infuse":
+              raise SystemExit("input is not the expected Infuse bundle")
+          if info.get("CFBundleShortVersionString") != expected:
+              raise SystemExit(
+                  f"expected Infuse {expected}, got {info.get('CFBundleShortVersionString')}"
+              )
+          print(f"validated Infuse {expected} ({info.get('CFBundleVersion')})")
+          PY
+
+      - name: Scan input IPA
+        shell: bash
+        run: |
+          set -euo pipefail
+          clamscan \
+            --database="$RUNNER_TEMP/clamav-db" \
+            --infected \
+            --archive=yes \
+            --max-filesize=300M \
+            --max-scansize=1G \
+            --max-files=50000 \
+            "$RUNNER_TEMP/Infuse-input.ipa"
+
+      - name: Verify input is decrypted
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP_DIR="$(zipinfo -1 "$RUNNER_TEMP/Infuse-input.ipa" \
+            | awk -F/ '/^Payload\/[^/]+[.]app\/$/{print $1 "/" $2; exit}')"
+          EXECUTABLE="$(unzip -p "$RUNNER_TEMP/Infuse-input.ipa" "$APP_DIR/Info.plist" \
+            | plutil -extract CFBundleExecutable raw -o - -)"
+          unzip -p "$RUNNER_TEMP/Infuse-input.ipa" "$APP_DIR/$EXECUTABLE" \
+            > "$RUNNER_TEMP/Infuse-main"
+          CRYPTID="$(otool -l "$RUNNER_TEMP/Infuse-main" \
+            | awk '/cmd LC_ENCRYPTION_INFO_64/{seen=1} seen && /cryptid/{print $2; exit}')"
+          [[ "$CRYPTID" == "0" ]]
+
+      - name: Download and verify InfusePlus
+        shell: bash
+        run: |
+          set -euo pipefail
+          INFUSEPLUS_URL="https://github.com/dayanch96/InfusePlus/releases/download/v${TWEAK_VERSION}/com.dvntm.infuseplus_${TWEAK_VERSION}_iphoneos-arm64.deb"
+          curl --fail --location --retry 3 --retry-delay 2 \
+            --output "$RUNNER_TEMP/InfusePlus.deb" "$INFUSEPLUS_URL"
+          printf '%s  %s\n' "$INFUSEPLUS_SHA256" "$RUNNER_TEMP/InfusePlus.deb" \
+            | shasum -a 256 --check
+
+      - name: Build InfuseTrakt injection library
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash InfuseTrakt/build-dylib.sh "$RUNNER_TEMP/InfuseTrakt-build"
+          file "$RUNNER_TEMP/InfuseTrakt-build/InfuseTrakt.dylib"
+
+      - name: Create private configuration bundle
+        shell: bash
+        env:
+          INFUSE_TRAKT_KEY: ${{ secrets.INFUSE_TRAKT_KEY }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/InfuseTrakt.bundle"
+          install -m 0644 InfuseTrakt/Info.plist \
+            "$RUNNER_TEMP/InfuseTrakt.bundle/Info.plist"
+          OUTPUT_PLIST="$RUNNER_TEMP/InfuseTrakt.bundle/InfuseTrakt.plist" \
+            python3 <<'PY'
+          import os
+          import plistlib
+          from pathlib import Path
+
+          key = os.environ.get("INFUSE_TRAKT_KEY", "").strip()
+          if not key or "\n" in key or "\r" in key:
+              raise SystemExit("repository secret INFUSE_TRAKT_KEY is missing or invalid")
+          with Path(os.environ["OUTPUT_PLIST"]).open("wb") as handle:
+              plistlib.dump({"InfuseKey": key}, handle, fmt=plistlib.FMT_BINARY)
+          PY
+          chmod 0600 "$RUNNER_TEMP/InfuseTrakt.bundle/InfuseTrakt.plist"
+
+      - name: Inject InfusePlus and self-hosted Trakt routing
+        shell: bash
+        run: |
+          set -euo pipefail
+          cyan \
+            -i "$RUNNER_TEMP/Infuse-input.ipa" \
+            -o "$RUNNER_TEMP/Infuse-private.ipa" \
+            -u -w -e \
+            -f \
+              "$RUNNER_TEMP/InfusePlus.deb" \
+              "$RUNNER_TEMP/InfuseTrakt-build/InfuseTrakt.dylib" \
+              "$RUNNER_TEMP/InfuseTrakt.bundle" \
+            -n "$DISPLAY_NAME" \
+            -b "$OUTPUT_BUNDLE_ID"
+          chmod 0600 "$RUNNER_TEMP/Infuse-private.ipa"
+
+      - name: Verify injected IPA structure
+        shell: bash
+        run: |
+          set -euo pipefail
+          unzip -tq "$RUNNER_TEMP/Infuse-private.ipa"
+          APP_DIR="$(zipinfo -1 "$RUNNER_TEMP/Infuse-private.ipa" \
+            | awk -F/ '/^Payload\/[^/]+[.]app\/$/{print $1 "/" $2; exit}')"
+          EXECUTABLE="$(unzip -p "$RUNNER_TEMP/Infuse-private.ipa" "$APP_DIR/Info.plist" \
+            | plutil -extract CFBundleExecutable raw -o - -)"
+
+          for required in \
+            "$APP_DIR/Frameworks/InfusePlus.dylib" \
+            "$APP_DIR/Frameworks/InfuseTrakt.dylib" \
+            "$APP_DIR/InfusePlus.bundle/Info.plist" \
+            "$APP_DIR/InfuseTrakt.bundle/Info.plist" \
+            "$APP_DIR/InfuseTrakt.bundle/InfuseTrakt.plist"; do
+            zipinfo -1 "$RUNNER_TEMP/Infuse-private.ipa" | grep -Fqx "$required"
+          done
+
+          unzip -p "$RUNNER_TEMP/Infuse-private.ipa" "$APP_DIR/$EXECUTABLE" \
+            > "$RUNNER_TEMP/Infuse-private-main"
+          otool -L "$RUNNER_TEMP/Infuse-private-main" \
+            | grep -Fq '@rpath/InfusePlus.dylib'
+          otool -L "$RUNNER_TEMP/Infuse-private-main" \
+            | grep -Fq '@rpath/InfuseTrakt.dylib'
+          unzip -p "$RUNNER_TEMP/Infuse-private.ipa" \
+            "$APP_DIR/Frameworks/InfuseTrakt.dylib" \
+            > "$RUNNER_TEMP/InfuseTrakt.dylib"
+          strings "$RUNNER_TEMP/InfuseTrakt.dylib" \
+            > "$RUNNER_TEMP/InfuseTrakt.strings.txt"
+          grep -Fq 'apiz.trakt.tv' "$RUNNER_TEMP/InfuseTrakt.strings.txt"
+
+      - name: Scan final IPA
+        shell: bash
+        run: |
+          set -euo pipefail
+          clamscan \
+            --database="$RUNNER_TEMP/clamav-db" \
+            --archive=yes \
+            --max-filesize=300M \
+            --max-scansize=1G \
+            --max-files=50000 \
+            "$RUNNER_TEMP/Infuse-private.ipa" \
+            | tee "$RUNNER_TEMP/clamav-final.txt"
+          grep -Fq 'Infected files: 0' "$RUNNER_TEMP/clamav-final.txt"
+
+      - name: Create checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          FINAL_NAME="Infuse-${EXPECTED_VERSION}-InfusePlus-${TWEAK_VERSION}-Trakt-private.ipa"
+          install -m 0600 "$RUNNER_TEMP/Infuse-private.ipa" "$RUNNER_TEMP/$FINAL_NAME"
+          cd "$RUNNER_TEMP"
+          shasum -a 256 "$FINAL_NAME" > "$FINAL_NAME.sha256"
+
+      - name: Create private draft release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          FINAL_NAME="Infuse-${EXPECTED_VERSION}-InfusePlus-${TWEAK_VERSION}-Trakt-private.ipa"
+          TAG="private-infuse-${EXPECTED_VERSION}-${GITHUB_RUN_NUMBER}"
+          gh release create "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "PRIVATE Infuse ${EXPECTED_VERSION} + Trakt (${GITHUB_RUN_NUMBER})" \
+            --notes "Private build. Contains the embedded Infuse Trakt shared key. Keep this release as a draft and share the IPA only through a trusted private channel. Input and output passed ClamAV in this run; static scanning is not a guarantee of safety." \
+            --draft \
+            "$RUNNER_TEMP/$FINAL_NAME" \
+            "$RUNNER_TEMP/$FINAL_NAME.sha256" \
+            "$RUNNER_TEMP/clamav-final.txt"
